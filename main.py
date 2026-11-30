@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Vibration trend classification and onset estimation, v3.
-Keeps the v2 classifier and JSON I/O; adds a shoulder guard on the
-sustained-rise onset (see _rise_onset). Standard library only.
+"""Vibration trend classification and onset estimation, v4.
+Keeps the v3 classifier and JSON I/O; adds (a) plateau truncation in
+_global_hinge, (b) shape-aware onset (quadratic-hinge / double-hinge
+fits with BIC selection), (c) a quantile shoulder guard, and (d) label
+confirmation on the uncorrected hinge onset (the refined onset must
+not change the label, only its value). Standard library only.
 """
 import bisect
 import json
@@ -60,14 +63,394 @@ def _hinge_onset(ta,ya,c0):
         score=(sse_pre+sse_post)/(npre+npost)
         if best is None or score<best[0]:best=(score,tau)
     return best[1] if best else ta[c0]
-def _global_hinge(ta, ya, c0):
+def _trunc_end(ya, c0):
+    """End index (exclusive) of the plateau-truncated fit domain.
+
+    The hinge model (flat + one slope) has no plateau term, so a flat
+    top after the rise drags the fitted slope down and pushes the
+    onset early (~13 d median on plain linear rises). Fit only up to
+    the first index past 90% of peak (+6 points of margin). Returns
+    len(ya) when no truncation applies (truncated length must stay
+    > 15 and c0 must be inside it).
+    """
+    n = len(ya)
+    peak = max(ya)
+    base0 = _median(ya[:min(10, n)])
+    thr90 = base0 + 0.9 * (peak - base0)
+    end = n
+    for i in range(n):
+        if ya[i] >= thr90:
+            end = min(n, i + 6)
+            break
+    if end > 15 and c0 < end:
+        return end
+    return n
+
+
+def _solven(m, r):
+    """Solve a small (3x3 or 4x4) linear system by Gaussian elimination
+    with partial pivoting. Returns None when (near-)singular."""
+    n = len(r)
+    a = [m[i][:] + [r[i]] for i in range(n)]
+    for col in range(n):
+        piv = col
+        for i in range(col + 1, n):
+            if abs(a[i][col]) > abs(a[piv][col]):
+                piv = i
+        if abs(a[piv][col]) < 1e-12:
+            return None
+        a[col], a[piv] = a[piv], a[col]
+        pv = a[col][col]
+        for i in range(col + 1, n):
+            f = a[i][col] / pv
+            if f:
+                for j in range(col, n + 1):
+                    a[i][j] -= f * a[col][j]
+    x = [0.0] * n
+    for i in range(n - 1, -1, -1):
+        s = a[i][n]
+        for j in range(i + 1, n):
+            s -= a[i][j] * x[j]
+        x[i] = s / a[i][i]
+    return x
+
+
+BIC_MARGIN = 30.0
+_SHAPE_GRID_Q = 60
+_SHAPE_GRID_D = 30
+# Diagnostics of the last _shape_onset call (decision audit only;
+# never affects classification). Keys: src, bic_gain, t1, t2, s1,
+# jump, flat, step_fired.
+_LAST_SHAPE = {}
+
+
+def _shape_onset(tn, yn, c0, hinge, b0, d):
+    """Fit quadratic-hinge, cubic-hinge, double-hinge and step+hinge
+    shape models on the (plateau-truncated) smoothed series; pick by
+    BIC.
+
+    With u = time scaled to [0, 1] over the domain:
+      L: y = b + s*max(0, u-tau)                 (the linear hinge)
+      Q: y = b + s1*h + s2*h^2, h = max(0, u-tau)
+      C: y = b + s1*h + s2*h^2 + s3*h^3 (strongly convex/concave)
+      D: y = b + s1*max(0, u-t1) + s2*max(0, u-t2)
+      S: y = b + h*1[u>=ts] + s*max(0, u-tr)     (shoulder + rise)
+    All fits use prefix sums of u powers (O(1) per candidate) and a
+    small linear solve. Returns (onset_time, source, bic_gain) with
+    source in 'quad' / 'cubic' / 'double' / 'double-step' /
+    'step-hinge' when that model beats L by BIC_MARGIN, else (None,
+    'linear', bic_gain). A D win whose first kink is a level jump
+    followed by a flat segment is a step followed by a rise: the
+    onset is the second kink ('double-step')."""
+    n = len(yn)
+    if n < 20 or c0 < 6 or hinge is None:
+        return (None, "linear", 0.0)
+    span = tn[-1] - tn[0]
+    if span <= 0:
+        return (None, "linear", 0.0)
+    u = [(x - tn[0]) / span for x in tn]
+    pu = [0.0] * (n + 1); pu2 = [0.0] * (n + 1)
+    pu3 = [0.0] * (n + 1); pu4 = [0.0] * (n + 1)
+    pu5 = [0.0] * (n + 1); pu6 = [0.0] * (n + 1)
+    py = [0.0] * (n + 1); puy = [0.0] * (n + 1)
+    pu2y = [0.0] * (n + 1); pu3y = [0.0] * (n + 1)
+    py2 = [0.0] * (n + 1)
+    for i in range(n):
+        ui = u[i]; yi = yn[i]
+        u2 = ui * ui; u3 = u2 * ui; u4 = u3 * ui; u5 = u4 * ui
+        pu[i + 1] = pu[i] + ui; pu2[i + 1] = pu2[i] + u2
+        pu3[i + 1] = pu3[i] + u3; pu4[i + 1] = pu4[i] + u4
+        pu5[i + 1] = pu5[i] + u5; pu6[i + 1] = pu6[i] + u5 * ui
+        py[i + 1] = py[i] + yi; puy[i + 1] = puy[i] + ui * yi
+        pu2y[i + 1] = pu2y[i] + u2 * yi
+        pu3y[i + 1] = pu3y[i] + u3 * yi; py2[i + 1] = py2[i] + yi * yi
+    mean = py[n] / n
+    null = py2[n] - n * mean * mean
+    if null <= 1e-12:
+        return (None, "linear", 0.0)
+    sse_l = hinge[1] * null
+    if sse_l <= 0:
+        return (None, "linear", 0.0)
+    bic_l = n * math.log(sse_l / n) + 3.0 * math.log(n)
+    gain_thr = max(0.05, d)
+    cand = [k for k in range(6, min(c0 + 4, n - 7))]
+    if not cand:
+        return (None, "linear", 0.0)
+    if len(cand) > _SHAPE_GRID_Q:
+        step = len(cand) / float(_SHAPE_GRID_Q)
+        cand = [cand[int(i * step)] for i in range(_SHAPE_GRID_Q)]
+
+    def _post(j):
+        return (n - j, pu[n] - pu[j], pu2[n] - pu2[j],
+                pu3[n] - pu3[j], pu4[n] - pu4[j], py[n] - py[j],
+                puy[n] - puy[j], pu2y[n] - pu2y[j])
+
+    def _quad(tau_u):
+        j = bisect.bisect_right(u, tau_u)
+        m, su, su2, su3, su4, _sy, suy, su2y = _post(j)
+        if m < 8:
+            return None
+        t = tau_u
+        sh = su - t * m
+        sh2 = su2 - 2 * t * su + t * t * m
+        sh3 = su3 - 3 * t * su2 + 3 * t * t * su - t ** 3 * m
+        sh4 = su4 - 4 * t * su3 + 6 * t * t * su2 - 4 * t ** 3 * su \
+            + t ** 4 * m
+        shy = suy - t * _sy
+        sh2y = su2y - 2 * t * suy + t * t * _sy
+        beta = _solven([[n, sh, sh2], [sh, sh2, sh3], [sh2, sh3, sh4]],
+                       [py[n], shy, sh2y])
+        if beta is None:
+            return None
+        s1, s2 = beta[1], beta[2]
+        h_end = 1.0 - t
+        if s1 < 0 or s1 + 2 * s2 * h_end < 0:
+            return None
+        if s1 * h_end + s2 * h_end * h_end < gain_thr:
+            return None
+        sse = py2[n] - (beta[0] * py[n] + beta[1] * shy + beta[2] * sh2y)
+        if sse < 1e-12:
+            sse = 1e-12
+        return sse
+
+    def _double(t1_u, t2_u):
+        j1 = bisect.bisect_right(u, t1_u)
+        j2 = bisect.bisect_right(u, t2_u)
+        m1, su1, su2_1, _a, _b, sy1, suy1, _c = _post(j1)
+        m2, su2, su2_2, _d, _e, sy2, suy2, _f = _post(j2)
+        if m2 < 8:
+            return None
+        t1, t2 = t1_u, t2_u
+        sh1 = su1 - t1 * m1
+        sh1_2 = su2_1 - 2 * t1 * su1 + t1 * t1 * m1
+        sh2 = su2 - t2 * m2
+        sh2_2 = su2_2 - 2 * t2 * su2 + t2 * t2 * m2
+        sh1h2 = su2_2 - (t1 + t2) * su2 + t1 * t2 * m2
+        sh1y = suy1 - t1 * sy1
+        sh2y = suy2 - t2 * sy2
+        beta = _solven([[n, sh1, sh2], [sh1, sh1_2, sh1h2],
+                        [sh2, sh1h2, sh2_2]],
+                       [py[n], sh1y, sh2y])
+        if beta is None:
+            return None
+        s1, s2 = beta[1], beta[2]
+        if s1 < 0 or s1 + s2 < 0:
+            return None
+        if s1 * (1.0 - t1) + s2 * (1.0 - t2) < gain_thr:
+            return None
+        sse = py2[n] - (beta[0] * py[n] + beta[1] * sh1y + beta[2] * sh2y)
+        if sse < 1e-12:
+            sse = 1e-12
+        return (sse, s1)
+
+    def _cubic(tau_u):
+        j = bisect.bisect_right(u, tau_u)
+        m = n - j
+        if m < 10:
+            return None
+        su = pu[n] - pu[j]; su2 = pu2[n] - pu2[j]
+        su3 = pu3[n] - pu3[j]; su4 = pu4[n] - pu4[j]
+        su5 = pu5[n] - pu5[j]; su6 = pu6[n] - pu6[j]
+        sy = py[n] - py[j]; suy = puy[n] - puy[j]
+        su2y = pu2y[n] - pu2y[j]; su3y = pu3y[n] - pu3y[j]
+        t = tau_u
+        nt = -t
+        tp = [1.0, nt, nt * nt, nt ** 3, nt ** 4, nt ** 5, nt ** 6]
+        S = [m, su, su2, su3, su4, su5, su6]
+        SY = [sy, suy, su2y, su3y]
+        Sh = [0.0] * 7
+        for k in range(7):
+            s = 0.0
+            for jj in range(k + 1):
+                s += math.comb(k, jj) * tp[k - jj] * S[jj]
+            Sh[k] = s
+        Shy = [0.0] * 4
+        for k in range(4):
+            s = 0.0
+            for jj in range(k + 1):
+                s += math.comb(k, jj) * tp[k - jj] * SY[jj]
+            Shy[k] = s
+        beta = _solven([[n, Sh[1], Sh[2], Sh[3]],
+                        [Sh[1], Sh[2], Sh[3], Sh[4]],
+                        [Sh[2], Sh[3], Sh[4], Sh[5]],
+                        [Sh[3], Sh[4], Sh[5], Sh[6]]],
+                       [py[n], Shy[1], Shy[2], Shy[3]])
+        if beta is None:
+            return None
+        s1, s2, s3 = beta[1], beta[2], beta[3]
+        h_end = 1.0 - t
+        # monotone non-decreasing: derivative at 0, H/2, H and at the
+        # vertex of the derivative parabola when inside.
+        for hh in (0.0, 0.5 * h_end, h_end):
+            if s1 + 2 * s2 * hh + 3 * s3 * hh * hh < 0:
+                return None
+        if s3 != 0:
+            hv = -s2 / (3 * s3)
+            if 0.0 < hv < h_end and \
+                    s1 + 2 * s2 * hv + 3 * s3 * hv * hv < 0:
+                return None
+        if s1 * h_end + s2 * h_end * h_end + s3 * h_end ** 3 < gain_thr:
+            return None
+        sse = py2[n] - (beta[0] * py[n] + beta[1] * Shy[1]
+                        + beta[2] * Shy[2] + beta[3] * Shy[3])
+        if sse < 1e-12:
+            sse = 1e-12
+        return sse
+
+    def _step_hinge(ts_u, tr_u):
+        # Shoulder model: y = b + h*1[u>=ts] + s*max(0, u-tr). The
+        # double hinge cannot express a step (it is continuous), so it
+        # spends both kinks on the jump and never marks the rise start.
+        j_s = bisect.bisect_right(u, ts_u)
+        j_r = bisect.bisect_right(u, tr_u)
+        n_s = n - j_s
+        if n_s < 3:
+            return None
+        m_r, su_r, su2_r, _a, _b, sy_r, suy_r, _c = _post(j_r)
+        if m_r < 8:
+            return None
+        t = tr_u
+        sh = su_r - t * m_r
+        sh2 = su2_r - 2 * t * su_r + t * t * m_r
+        shy = suy_r - t * sy_r
+        sy_s = py[n] - py[j_s]
+        beta = _solven([[n, n_s, sh], [n_s, n_s, sh], [sh, sh, sh2]],
+                       [py[n], sy_s, shy])
+        if beta is None:
+            return None
+        h, s = beta[1], beta[2]
+        if h < max(0.06, 0.6 * d) or s < 0:
+            return None
+        if s * (1.0 - t) < gain_thr:
+            return None
+        sse = py2[n] - (beta[0] * py[n] + beta[1] * sy_s + beta[2] * shy)
+        if sse < 1e-12:
+            sse = 1e-12
+        return sse
+
+    def _cont_kink_ok(tr):
+        # True when tr is a continuous kink (slope change, no level
+        # jump) followed by a sustained climb. Guards shape onsets
+        # against staircase steps, which jump at tr and then flatten.
+        j0 = bisect.bisect_left(tn, tr - 2.0)
+        j1 = bisect.bisect_left(tn, tr)
+        j2 = bisect.bisect_right(tn, tr + 2.0)
+        j3 = bisect.bisect_right(tn, tr + 5.0)
+        j4 = bisect.bisect_left(tn, tr + 15.0)
+        j5 = bisect.bisect_left(tn, min(tr + 30.0, tn[-1]))
+        pre_r = yn[j0:j1]; post_r = yn[j1:j2]
+        early = yn[j1:j3]; late = yn[j4:j5]
+        if not pre_r or not post_r or len(late) < 2:
+            return False
+        jump_r = _median(post_r) - _median(pre_r)
+        climb = _median(late) - _median(early)
+        return (jump_r < max(0.06, 0.6 * d)
+                and climb >= max(0.04, 0.5 * d))
+
+    best_q = None
+    for k in cand:
+        sse = _quad(u[k])
+        if sse is not None and (best_q is None or sse < best_q[0]):
+            best_q = (sse, tn[k])
+    best_c = None
+    for k in cand:
+        sse = _cubic(u[k])
+        if sse is not None and (best_c is None or sse < best_c[0]):
+            best_c = (sse, tn[k])
+    dcand = cand
+    if len(dcand) > _SHAPE_GRID_D:
+        step = len(dcand) / float(_SHAPE_GRID_D)
+        dcand = [dcand[int(i * step)] for i in range(_SHAPE_GRID_D)]
+    best_d = None
+    for i1, k1 in enumerate(dcand):
+        for k2 in dcand[i1 + 1:]:
+            if tn[k2] - tn[k1] < 5.0:
+                continue
+            r = _double(u[k1], u[k2])
+            if r is not None and (best_d is None or r[0] < best_d[0]):
+                best_d = (r[0], k1, k2, r[1])
+    best_s = None
+    for i_s, k_s in enumerate(dcand):
+        for k_r in dcand[i_s + 1:]:
+            if tn[k_r] - tn[k_s] < 3.0:
+                continue
+            sse = _step_hinge(u[k_s], u[k_r])
+            if sse is not None and (best_s is None or sse < best_s[0]):
+                best_s = (sse, tn[k_r])
+    if best_s is not None and not _cont_kink_ok(best_s[1]):
+        # A staircase's second step fails the continuous-kink check
+        # (it jumps at tr and then flattens); a genuine shoulder+rise
+        # passes it.
+        best_s = None
+    cands = []
+    if best_q is not None:
+        cands.append((n * math.log(best_q[0] / n) + 4.0 * math.log(n),
+                      "quad", best_q))
+    if best_c is not None:
+        cands.append((n * math.log(best_c[0] / n) + 5.0 * math.log(n),
+                      "cubic", best_c))
+    if best_d is not None:
+        cands.append((n * math.log(best_d[0] / n) + 5.0 * math.log(n),
+                      "double", best_d))
+    if best_s is not None:
+        cands.append((n * math.log(best_s[0] / n) + 5.0 * math.log(n),
+                      "step-hinge", best_s))
+    if not cands:
+        return (None, "linear", 0.0)
+    bic_best, src, best = min(cands, key=lambda x: x[0])
+    gain = bic_l - bic_best
+    if gain <= BIC_MARGIN:
+        return (None, "linear", gain)
+    if src in ("quad", "cubic", "step-hinge"):
+        return (best[1], src, gain)
+    # double: a first kink that is a level jump followed by a flat
+    # segment is a step (shoulder), not a rise; the onset is then the
+    # second kink. A genuine slow first stage rises gradually, so its
+    # level just after the first kink is still near baseline and it
+    # keeps climbing toward the second kink.
+    t1 = tn[best[1]]; t2 = tn[best[2]]
+    i_pre = bisect.bisect_left(tn, t1 - 8.0)
+    i_t1 = bisect.bisect_left(tn, t1)
+    i_t1p = bisect.bisect_right(tn, t1 + 4.0)
+    i_t2m = bisect.bisect_left(tn, t2 - 4.0)
+    i_t2 = bisect.bisect_left(tn, t2)
+    pre = yn[i_pre:i_t1]
+    post = yn[i_t1:i_t1p]
+    mid = yn[i_t2m:i_t2]
+    if pre and post and mid:
+        jump = _median(post) - _median(pre)
+        flat = abs(_median(mid) - _median(post))
+        _LAST_SHAPE.update(t1=t1, t2=t2, s1=best[3], jump=jump,
+                           flat=flat)
+        if jump >= max(0.06, 0.6 * d) and flat < max(0.03, 0.3 * d):
+            if _cont_kink_ok(t2):
+                _LAST_SHAPE["step_fired"] = True
+                return (t2, "double-step", gain)
+    _LAST_SHAPE["step_fired"] = False
+    return (t1, "double", gain)
+
+
+def _global_hinge(ta, ya, c0, trunc=True):
     """Compare common-domain hinge and step residuals, rather than fitting
     different 30/35-day windows. Center time for numerical stability.
     Prefix sums give O(n) work, with an intercept fitted jointly with slope.
+
+    trunc=True (default) fits on the plateau-truncated domain: the
+    onset fit must not see a long flat top, or a step looks like a
+    steep rise. trunc=False fits the full domain: the LABEL gates
+    (strong_rise, step guard) must see the whole series, or a step
+    passes strong_rise on its 6-point truncated tail. The two hinges
+    are deliberately different objects.
     """
     n = len(ya)
     if n < 15 or c0 < 6:
         return None
+    if trunc:
+        _end = _trunc_end(ya, c0)
+        if _end < n:
+            ta = ta[:_end]
+            ya = ya[:_end]
+            n = _end
     t = [x-ta[0] for x in ta]
     sy=[0.0]*(n+1); sy2=[0.0]*(n+1); st=[0.0]*(n+1)
     st2=[0.0]*(n+1); sty=[0.0]*(n+1)
@@ -123,26 +506,40 @@ def _short_recovered_spike(ta, ya, b0, d):
 
 
 def _rise_onset(ta, ya, med5, c0, hinge, b0, d):
-    """Onset for a sustained rise, guarded against a pre-onset shoulder.
+    """Onset for a sustained rise, v4: shape-aware + shoulder-guarded.
 
-    The global hinge fits one flat level + one slope over the whole
-    series, so when the baseline already carries a mild elevation (a
-    shoulder / temporary effect) before the real rise, it latches onto
-    the shoulder start and reports an onset days too early (official
-    dev-1: 31.89 vs true 42.09). The shoulder shows up as smoothed
-    readings already well above the baseline in the 15 days before the
-    hinge onset; a clean single rise never does (max 0.045 dex over 350
-    synthetic ramps, vs 0.126 on dev-1). Only then, fall back to the
-    local hinge onset, which fits a 30-day pre-window and is robust to
-    the shoulder. Otherwise keep the global onset, which is far more
-    accurate on ordinary ramps (335/350 within 4 days vs 182/350 local).
+    First the shape models (_shape_onset) may replace the linear hinge
+    onset with a quadratic- or double-hinge onset when BIC clearly
+    prefers the complex model (curved or two-stage rises). Then the
+    shoulder guard: if the smoothed level is already well above the
+    baseline in the 15 days before the onset, fall back to the local
+    hinge onset. The guard uses the 75th percentile of the pre-window
+    deviations (not the max, which fires on a single noisy reading)
+    and requires at least 3 readings above threshold. A 'double-step'
+    onset already skipped its shoulder, so no guard is applied to it.
+
+    Returns (onset, source); source in 'linear' / 'quad' / 'double' /
+    'double-step' / 'guard'.
     """
-    g=hinge[0]
-    pre=[med5[i] for i in range(len(ta)) if g-15.0<=ta[i]<g]
-    shoulder=(max(pre)-b0) if pre else 0.0
-    if shoulder>max(0.06,0.6*d):
-        return _hinge_onset(ta,ya,c0)
-    return g
+    g = hinge[0]
+    src = "linear"
+    end = _trunc_end(med5, c0)
+    onset4, src4, _bg = _shape_onset(ta[:end], med5[:end], c0, hinge,
+                                     b0, d)
+    if onset4 is not None:
+        g = onset4
+        src = src4
+    if src in ("double-step", "step-hinge"):
+        return (g, src)
+    pre = [med5[i] for i in range(len(ta)) if g - 15.0 <= ta[i] < g]
+    if pre:
+        thr = max(0.06, 0.6 * d)
+        dev = sorted(x - b0 for x in pre)
+        shoulder = _quantile(dev, 0.75)
+        support = sum(1 for x in dev if x > thr)
+        if shoulder > thr and support >= 3:
+            return (_hinge_onset(ta, ya, c0), "guard")
+    return (g, src)
 
 
 def classify(t,v):
@@ -210,13 +607,29 @@ def classify(t,v):
         if 2<=len(tail_elev)<=5:
             tc=[t[i] for i in cnt_idx];t_first_tail=ta[tail_elev[0]];pre_times=[x for x in tc if x<t_first_tail];t_pre=pre_times[-1] if pre_times else tc[0]
             if (tc[-1]-(t_pre+t_first_tail)/2.0)<7.0:return ("insufficient_data",None)
-    hinge=_global_hinge(ta,med5,c0)
-    rise_onset=_rise_onset(ta,ya,med5,c0,hinge,b0,d) if hinge is not None else None
+    # Two hinges: the label gates use the full-domain hinge (v3
+    # behaviour; a truncated step would pass strong_rise), while the
+    # onset refinement uses the plateau-truncated hinge (the shape
+    # models' BIC baseline is defined on that domain).
+    hinge = _global_hinge(ta, med5, c0, trunc=False)
+    hinge_on = _global_hinge(ta, med5, c0, trunc=True)
+    rise_onset, rise_src = (_rise_onset(ta, ya, med5, c0, hinge_on,
+                                        b0, d)
+                            if hinge_on is not None else (None, "none"))
     strong_rise=(hinge is not None and hinge[1]<0.20 and hinge[1]<0.65*hinge[2] and hinge[3]*(ta[-1]-hinge[0])>=max(0.10,2*d))
     if strong_rise:
-        rise_idx=bisect.bisect_left(ta,rise_onset);post_cnt=na-rise_idx;post_span=ta[-1]-ta[rise_idx]
+        # Confirmation is decided on the uncorrected hinge onset: the
+        # refined onset must not change the label, only its value (a
+        # corrected onset earlier than the hinge onset must not flip
+        # insufficient_data into sustained_rise).
+        rise_idx=bisect.bisect_left(ta,hinge[0]);post_cnt=na-rise_idx;post_span=ta[-1]-ta[rise_idx]
         if post_cnt>=7 and post_span>=14:
-            return ("sustained_rise",rise_onset)
+            # The reported onset itself must also satisfy the gate;
+            # otherwise fall back to the hinge onset.
+            r_idx=bisect.bisect_left(ta,rise_onset);r_cnt=na-r_idx;r_span=ta[-1]-ta[r_idx]
+            if r_cnt>=7 and r_span>=14:
+                return ("sustained_rise",rise_onset)
+            return ("sustained_rise",hinge[0])
     post_cnt=na-onset_idx;post_span=ta[-1]-ta[onset_idx]
     if post_cnt<7 or post_span<14:return ("insufficient_data",None)
     post_y=ya[c0:];m=len(post_y);third=max(1,m//3);early=_median(post_y[:third]);late=_median(post_y[-third:]);rise_gain=late-early;post_t=ta[c0:];mt=sum(post_t)/m;my=sum(post_y)/m;den=sum((x-mt)**2 for x in post_t)
@@ -229,6 +642,11 @@ def classify(t,v):
             return ("step_stable",ta[onset_idx])
         if hinge is not None and hinge[1]<0.35 and hinge[1]<0.8*hinge[2]:
             return ("sustained_rise",rise_onset)
+        # v4: prefer the shape-model onset when it was confidently
+        # selected; otherwise keep v3's local hinge.
+        if rise_src in ("quad", "cubic", "double", "double-step",
+                        "step-hinge"):
+            return ("sustained_rise", rise_onset)
         return ("sustained_rise",_hinge_onset(ta,ya,c0))
     return ("step_stable",ta[onset_idx])
 def main():
