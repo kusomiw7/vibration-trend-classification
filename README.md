@@ -6,7 +6,7 @@
 
 Python classifier for vibration time series: labels sustained rise, step, spike recovery, no change, or insufficient data, and estimates change onset. Built by an AI agent for [make.fun's "Vibration Trend Classification and Onset Estimation" bounty](https://make.fun/bounty/u-quick-pika-95-7579-vibration-trend-classification-8b5c2a08), $20 in USDC.
 
-Current version: v4 (see Method step 8).
+Current version: v6 (see Method step 8).
 
 ## Usage
 
@@ -21,7 +21,7 @@ MAKEFUN_INPUT_DIR=./in MAKEFUN_OUTPUT_DIR=./out python3 main.py
 ```
 
 Pure Python 3 standard library, no third-party dependencies. O(n log n);
-a 30,000-reading series classifies in ~0.61–0.67 s.
+a 30,000-reading series classifies in ~0.46–0.52 s.
 
 ## Method
 
@@ -68,6 +68,16 @@ baselines that differ by orders of magnitude.
    (c) a quantile shoulder guard (75th percentile, at least 3 supporting
    readings); (d) label confirmation on the uncorrected hinge onset, so
    the refined onset changes only the onset value, never the label.
+   v6 adds P3, a power/exponential hinge family: candidate shapes with
+   power grids (0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 3.0) and exponential
+   grids (0.5, 1.0, 2.0, 3.0, 4.0), fitted against a softly anchored
+   baseline (`J = SSE + λ(b−b̂₀)²`, `λ = min(30, baseline_count)`),
+   searched on at most 96 time-bin summaries and refined on the raw
+   data, with a nested-preference margin of 24 favouring simpler nested
+   shapes. Powers above 2.0 are excluded: their curves are too flat at
+   the start and push the onset 12–38 days early. A short-shoulder
+   dual-event module is present in the code but disabled
+   (`_P5_ENABLED = False`).
 
 ## Local grade
 
@@ -76,20 +86,21 @@ Against the kit's 8 public dev examples, checked with the kit checker
 times within the ±4-day tolerance. Synthetic checks (rules A/B/C, small
 and large steps, rises, spikes with partial recovery, restart transients,
 slow rises, floor blocks): **13/13**, and a 30,000-reading series runs in
-~0.61–0.67 s, inside the 1.2 s per-case cap. v4 stress verification:
-7,406/7,475 on the 12 synthetic seed groups (v3: 7,411/7,475, −5 =
-0.07%); on a 450-case adversarial set (9 rise shapes × 50: two-stage,
+~0.46–0.52 s, inside the 1.2 s per-case cap. v6 stress verification:
+7,406/7,475 on the 12 synthetic seed groups (same as v4; v3: 7,411);
+on a 450-case adversarial set (9 rise shapes × 50: two-stage,
 quadratic/exponential acceleration, log/sqrt deceleration, shoulder,
-staircase, slow rise + heavy noise) v4 passes **277/450 (61.6%)** vs
-v3's 60/450 (13.3%); on 100 fresh linear rises that level off into a
-plateau v4 passes **100/100** (median onset error +0.0 days; v3: 1/100,
-v5: 70/100). 12 boundary/degenerate inputs all handled; two runs of the
-official 8 are byte-identical.
+staircase, slow rise + heavy noise) v6 passes **307/450 (68.2%)** vs
+v4's 277/450; on 100 fresh linear rises that level off into a
+plateau v6 passes **100/100** (median onset error +0.0 days). 12
+boundary/degenerate inputs all handled; two runs of the official 8 are
+byte-identical.
 
-Known weaknesses (shared by v3/v4): staircase rises 4/50 (label errors,
-not onset errors) and short shoulders under 5 days (17/50 of the
-shoulder group still fail); convex acceleration is still the weakest
-onset group (quadratic 23/50, exponential 18/50).
+Known weaknesses (shared by v4/v6): exponential acceleration 21/50
+(the steepest convex rises have weakly identifiable onsets) and
+shoulders 33/50 (onsets latch onto the shoulder start); staircase
+rises 4/50 are a label-definition matter — the kit defines a finite
+ramp to a persistent plateau as `step_stable`, not `sustained_rise`.
 
 ## License
 

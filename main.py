@@ -120,8 +120,409 @@ _SHAPE_GRID_Q = 60
 _SHAPE_GRID_D = 30
 # Diagnostics of the last _shape_onset call (decision audit only;
 # never affects classification). Keys: src, bic_gain, t1, t2, s1,
-# jump, flat, step_fired.
+# jump, flat, step_fired, s_tr, s_gain (v6 P5: best step+hinge
+# rise-start and its BIC gain over linear, even when the S model
+# does not win -- the P5 second opinion reads these).
 _LAST_SHAPE = {}
+
+
+def _cont_kink_ok(tn, yn, tr, d):
+    """True when tr is a continuous kink (slope change, no level
+    jump) followed by a sustained climb. Guards shape onsets
+    against staircase steps, which jump at tr and then flatten."""
+    j0 = bisect.bisect_left(tn, tr - 2.0)
+    j1 = bisect.bisect_left(tn, tr)
+    j2 = bisect.bisect_right(tn, tr + 2.0)
+    j3 = bisect.bisect_right(tn, tr + 5.0)
+    j4 = bisect.bisect_left(tn, tr + 15.0)
+    j5 = bisect.bisect_left(tn, min(tr + 30.0, tn[-1]))
+    pre_r = yn[j0:j1]; post_r = yn[j1:j2]
+    early = yn[j1:j3]; late = yn[j4:j5]
+    if not pre_r or not post_r or len(late) < 2:
+        return False
+    jump_r = _median(post_r) - _median(pre_r)
+    climb = _median(late) - _median(early)
+    return (jump_r < max(0.06, 0.6 * d)
+            and climb >= max(0.04, 0.5 * d))
+
+
+# --- v6 P5: short-shoulder second opinion (independent switch) ---
+# When the primary onset is a shoulder step (or pre-shoulder noise),
+# the step+hinge model often recovers the true rise start but its
+# BIC gain is below BIC_MARGIN, so it never wins. P5 lets it override
+# the primary onset only when: its rise start is > _P5_MIN_SHIFT days
+# later, its BIC gain clears _P5_MIN_GAIN, and it is a continuous
+# kink (not itself a step). It only ever moves the onset LATER.
+_P5_ENABLED = False
+_P5_MIN_GAIN = 10.0
+_P5_MIN_SHIFT = 4.0
+
+
+# --- v6: module-level shape fits (refactored out of _shape_onset so the
+# P2 blocked-CV gate can refit the same families on training folds).
+# A PS dict holds u in [0,1] over the fit domain plus prefix sums of u
+# powers and y. Each _fit_*_ps returns (sse, kind, params) or None;
+# params carry everything _predict needs. Behaviour is identical to
+# the v4 inner functions (same normal equations, same guards).
+def _ps_build(u, y):
+    n = len(y)
+    pu = [0.0] * (n + 1); pu2 = [0.0] * (n + 1)
+    pu3 = [0.0] * (n + 1); pu4 = [0.0] * (n + 1)
+    pu5 = [0.0] * (n + 1); pu6 = [0.0] * (n + 1)
+    py = [0.0] * (n + 1); puy = [0.0] * (n + 1)
+    pu2y = [0.0] * (n + 1); pu3y = [0.0] * (n + 1)
+    py2 = [0.0] * (n + 1)
+    for i in range(n):
+        ui = u[i]; yi = y[i]
+        u2 = ui * ui; u3 = u2 * ui; u4 = u3 * ui; u5 = u4 * ui
+        pu[i + 1] = pu[i] + ui; pu2[i + 1] = pu2[i] + u2
+        pu3[i + 1] = pu3[i] + u3; pu4[i + 1] = pu4[i] + u4
+        pu5[i + 1] = pu5[i] + u5; pu6[i + 1] = pu6[i] + u5 * ui
+        py[i + 1] = py[i] + yi; puy[i + 1] = puy[i] + ui * yi
+        pu2y[i + 1] = pu2y[i] + u2 * yi
+        pu3y[i + 1] = pu3y[i] + u3 * yi; py2[i + 1] = py2[i] + yi * yi
+    return {"u": u, "y": y, "n": n, "pu": pu, "pu2": pu2, "pu3": pu3,
+            "pu4": pu4, "pu5": pu5, "pu6": pu6, "py": py, "puy": puy,
+            "pu2y": pu2y, "pu3y": pu3y, "py2": py2}
+
+
+def _ps_post(ps, j):
+    n = ps["n"]
+    return (n - j, ps["pu"][n] - ps["pu"][j], ps["pu2"][n] - ps["pu2"][j],
+            ps["pu3"][n] - ps["pu3"][j], ps["pu4"][n] - ps["pu4"][j],
+            ps["py"][n] - ps["py"][j], ps["puy"][n] - ps["puy"][j],
+            ps["pu2y"][n] - ps["pu2y"][j])
+
+
+def _fit_quad_ps(ps, tau_u, gain_thr):
+    """y = b + s1*h + s2*h^2, h = max(0, u-tau)."""
+    n = ps["n"]
+    u = ps["u"]
+    j = bisect.bisect_right(u, tau_u)
+    m, su, su2, su3, su4, _sy, suy, su2y = _ps_post(ps, j)
+    if m < 8:
+        return None
+    t = tau_u
+    sh = su - t * m
+    sh2 = su2 - 2 * t * su + t * t * m
+    sh3 = su3 - 3 * t * su2 + 3 * t * t * su - t ** 3 * m
+    sh4 = su4 - 4 * t * su3 + 6 * t * t * su2 - 4 * t ** 3 * su \
+        + t ** 4 * m
+    shy = suy - t * _sy
+    sh2y = su2y - 2 * t * suy + t * t * _sy
+    beta = _solven([[n, sh, sh2], [sh, sh2, sh3], [sh2, sh3, sh4]],
+                   [ps["py"][n], shy, sh2y])
+    if beta is None:
+        return None
+    s1, s2 = beta[1], beta[2]
+    h_end = 1.0 - t
+    if s1 < 0 or s1 + 2 * s2 * h_end < 0:
+        return None
+    if s1 * h_end + s2 * h_end * h_end < gain_thr:
+        return None
+    sse = ps["py2"][n] - (beta[0] * ps["py"][n] + beta[1] * shy
+                          + beta[2] * sh2y)
+    if sse < 1e-12:
+        sse = 1e-12
+    return (sse, "quad", (beta[0], s1, s2, t))
+
+
+def _fit_double_ps(ps, t1_u, t2_u, gain_thr):
+    """y = b + s1*max(0, u-t1) + s2*max(0, u-t2)."""
+    n = ps["n"]
+    u = ps["u"]
+    j1 = bisect.bisect_right(u, t1_u)
+    j2 = bisect.bisect_right(u, t2_u)
+    m1, su1, su2_1, _a, _b, sy1, suy1, _c = _ps_post(ps, j1)
+    m2, su2, su2_2, _d, _e, sy2, suy2, _f = _ps_post(ps, j2)
+    if m2 < 8:
+        return None
+    t1, t2 = t1_u, t2_u
+    sh1 = su1 - t1 * m1
+    sh1_2 = su2_1 - 2 * t1 * su1 + t1 * t1 * m1
+    sh2 = su2 - t2 * m2
+    sh2_2 = su2_2 - 2 * t2 * su2 + t2 * t2 * m2
+    sh1h2 = su2_2 - (t1 + t2) * su2 + t1 * t2 * m2
+    sh1y = suy1 - t1 * sy1
+    sh2y = suy2 - t2 * sy2
+    beta = _solven([[n, sh1, sh2], [sh1, sh1_2, sh1h2],
+                    [sh2, sh1h2, sh2_2]],
+                   [ps["py"][n], sh1y, sh2y])
+    if beta is None:
+        return None
+    s1, s2 = beta[1], beta[2]
+    if s1 < 0 or s1 + s2 < 0:
+        return None
+    if s1 * (1.0 - t1) + s2 * (1.0 - t2) < gain_thr:
+        return None
+    sse = ps["py2"][n] - (beta[0] * ps["py"][n] + beta[1] * sh1y
+                          + beta[2] * sh2y)
+    if sse < 1e-12:
+        sse = 1e-12
+    return (sse, "double", (beta[0], s1, s2, t1, t2))
+
+
+def _fit_cubic_ps(ps, tau_u, gain_thr):
+    """y = b + s1*h + s2*h^2 + s3*h^3, h = max(0, u-tau)."""
+    n = ps["n"]
+    u = ps["u"]
+    j = bisect.bisect_right(u, tau_u)
+    m = n - j
+    if m < 10:
+        return None
+    su = ps["pu"][n] - ps["pu"][j]; su2 = ps["pu2"][n] - ps["pu2"][j]
+    su3 = ps["pu3"][n] - ps["pu3"][j]; su4 = ps["pu4"][n] - ps["pu4"][j]
+    su5 = ps["pu5"][n] - ps["pu5"][j]; su6 = ps["pu6"][n] - ps["pu6"][j]
+    sy = ps["py"][n] - ps["py"][j]; suy = ps["puy"][n] - ps["puy"][j]
+    su2y = ps["pu2y"][n] - ps["pu2y"][j]
+    su3y = ps["pu3y"][n] - ps["pu3y"][j]
+    t = tau_u
+    nt = -t
+    tp = [1.0, nt, nt * nt, nt ** 3, nt ** 4, nt ** 5, nt ** 6]
+    S = [m, su, su2, su3, su4, su5, su6]
+    SY = [sy, suy, su2y, su3y]
+    Sh = [0.0] * 7
+    for k in range(7):
+        s = 0.0
+        for jj in range(k + 1):
+            s += math.comb(k, jj) * tp[k - jj] * S[jj]
+        Sh[k] = s
+    Shy = [0.0] * 4
+    for k in range(4):
+        s = 0.0
+        for jj in range(k + 1):
+            s += math.comb(k, jj) * tp[k - jj] * SY[jj]
+        Shy[k] = s
+    beta = _solven([[n, Sh[1], Sh[2], Sh[3]],
+                    [Sh[1], Sh[2], Sh[3], Sh[4]],
+                    [Sh[2], Sh[3], Sh[4], Sh[5]],
+                    [Sh[3], Sh[4], Sh[5], Sh[6]]],
+                   [ps["py"][n], Shy[1], Shy[2], Shy[3]])
+    if beta is None:
+        return None
+    s1, s2, s3 = beta[1], beta[2], beta[3]
+    h_end = 1.0 - t
+    for hh in (0.0, 0.5 * h_end, h_end):
+        if s1 + 2 * s2 * hh + 3 * s3 * hh * hh < 0:
+            return None
+    if s3 != 0:
+        hv = -s2 / (3 * s3)
+        if 0.0 < hv < h_end and \
+                s1 + 2 * s2 * hv + 3 * s3 * hv * hv < 0:
+            return None
+    if s1 * h_end + s2 * h_end * h_end + s3 * h_end ** 3 < gain_thr:
+        return None
+    sse = ps["py2"][n] - (beta[0] * ps["py"][n] + beta[1] * Shy[1]
+                          + beta[2] * Shy[2] + beta[3] * Shy[3])
+    if sse < 1e-12:
+        sse = 1e-12
+    return (sse, "cubic", (beta[0], s1, s2, s3, t))
+
+
+def _fit_step_ps(ps, ts_u, tr_u, gain_thr, d):
+    """y = b + h*1[u>=ts] + s*max(0, u-tr) (shoulder + rise)."""
+    n = ps["n"]
+    u = ps["u"]
+    j_s = bisect.bisect_right(u, ts_u)
+    j_r = bisect.bisect_right(u, tr_u)
+    n_s = n - j_s
+    if n_s < 3:
+        return None
+    m_r, su_r, su2_r, _a, _b, sy_r, suy_r, _c = _ps_post(ps, j_r)
+    if m_r < 8:
+        return None
+    t = tr_u
+    sh = su_r - t * m_r
+    sh2 = su2_r - 2 * t * su_r + t * t * m_r
+    shy = suy_r - t * sy_r
+    sy_s = ps["py"][n] - ps["py"][j_s]
+    beta = _solven([[n, n_s, sh], [n_s, n_s, sh], [sh, sh, sh2]],
+                   [ps["py"][n], sy_s, shy])
+    if beta is None:
+        return None
+    h, s = beta[1], beta[2]
+    if h < max(0.06, 0.6 * d) or s < 0:
+        return None
+    if s * (1.0 - t) < gain_thr:
+        return None
+    sse = ps["py2"][n] - (beta[0] * ps["py"][n] + beta[1] * sy_s
+                          + beta[2] * shy)
+    if sse < 1e-12:
+        sse = 1e-12
+    return (sse, "step-hinge", (beta[0], h, s, ts_u, tr_u))
+
+
+# --- v6 P3: power / exponential hinge (soft-anchored baseline) ---
+# y = b + A*f(t, tau), f a power or exponential basis normalised so
+# f = 0 at tau and f = 1 at the domain end:
+#   power: f = ((u-tau)/(1-tau))^p,  p in POWER_GRID
+#   exp:   f = expm1(k*(u-tau)/(1-tau))/expm1(k),  k in EXP_GRID
+# The intercept is soft-anchored to the stable baseline estimate b0
+# (it must not float freely per candidate onset): the fit minimises
+# J = SSE + lam*(b - b0)^2 with lam = min(30, baseline_count), the
+# number of points before tau. BIC uses J with k = 4 parameters.
+# Onset-profile guard: when the J profile over tau is wide (several
+# candidate onsets >8 days apart within 6 BIC points), the onset is
+# not identifiable from the data, so a marginal BIC advantage is not
+# enough to move it -- a wide profile needs gain > 2*BIC_MARGIN.
+# Performance: the grid search runs on <= _P3_BINS equal-time bin
+# summaries; only the top few candidates are refined on raw data.
+# v6: p > 2.0 dropped (measured, see NOTES.md): a power law with
+# a flat start cannot identify its own onset -- the fit pushes
+# tau up to 38 days early while fitting the steep part well
+# (b2: power-p3 onset median -18 d, 1/50 within +-4 d, while
+# exp-k3 recovers +4 d). p <= 2.0 keeps the onset identified.
+POWER_GRID = (0.5, 0.75, 1.0, 1.5, 2.0)
+EXP_GRID = (0.5, 1.0, 2.0, 3.0, 4.0)
+_P3_BINS = 96
+_P3_TAU_GRID = 24
+_P3_REFINE_TOP = 3
+_P3_PROFILE_MAX_WIDTH = 8.0
+_P3_PROFILE_BIC = 6.0
+_P3_PROFILE_GAIN_MULT = 2.0
+# Nesting preference: a P3 candidate within this many BIC points of
+# the best family is preferred when it clears BIC_MARGIN on its own
+# (the unconstrained family's advantage is likely noise-fitting).
+_P3_NEST_MARGIN = 24.0
+
+
+def _bin_series(u, y, max_bins):
+    """Equal-time bin summaries: (u_mean, y_mean, weight) per bin."""
+    n = len(y)
+    if n <= max_bins:
+        return list(u), list(y), [1.0] * n
+    u0, u1 = u[0], u[-1]
+    span = u1 - u0
+    if span <= 0:
+        return list(u), list(y), [1.0] * n
+    nb = min(max_bins, n)
+    sums_u = [0.0] * nb
+    sums_y = [0.0] * nb
+    cnts = [0] * nb
+    for ui, yi in zip(u, y):
+        b = int((ui - u0) / span * nb)
+        if b >= nb:
+            b = nb - 1
+        sums_u[b] += ui
+        sums_y[b] += yi
+        cnts[b] += 1
+    ub, yb, wb = [], [], []
+    for b in range(nb):
+        if cnts[b] > 0:
+            ub.append(sums_u[b] / cnts[b])
+            yb.append(sums_y[b] / cnts[b])
+            wb.append(float(cnts[b]))
+    return ub, yb, wb
+
+
+def _powexp_basis(u_val, tau_u, shape, par):
+    if u_val <= tau_u:
+        return 0.0
+    uu = (u_val - tau_u) / (1.0 - tau_u)
+    if shape == "power":
+        return uu ** par
+    return math.expm1(par * uu) / math.expm1(par)
+
+
+def _fit_powexp(u, y, w, tau_u, shape, par, gain_thr, b0_hat, lam):
+    """Soft-anchored fit of y = b + A*f(u; tau, par).
+    Returns (J, kind, params) or None. J = SSE + lam*(b-b0_hat)^2."""
+    n = len(y)
+    if n < 8 or tau_u >= 1.0:
+        return None
+    s0 = s1 = s2 = sy = sfy = syy = 0.0
+    for ui, yi, wi in zip(u, y, w):
+        f = _powexp_basis(ui, tau_u, shape, par)
+        s0 += wi
+        s1 += wi * f
+        s2 += wi * f * f
+        sy += wi * yi
+        sfy += wi * f * yi
+        syy += wi * yi * yi
+    beta = _solven([[s0 + lam, s1], [s1, s2]],
+                   [sy + lam * b0_hat, sfy])
+    if beta is None:
+        return None
+    b, a = beta[0], beta[1]
+    if a < 0:
+        return None
+    if a < gain_thr:
+        return None
+    sse = (syy - 2.0 * b * sy - 2.0 * a * sfy + b * b * s0
+           + 2.0 * b * a * s1 + a * a * s2)
+    if sse < 0.0:
+        sse = 0.0
+    j = sse + lam * (b - b0_hat) ** 2
+    if j < 1e-12:
+        j = 1e-12
+    return (j, shape, (b, a, tau_u, par))
+
+
+def _p3_search(u, y, cand_u, gain_thr, b0):
+    """Grid-search power/exp hinges on binned summaries, refine the
+    best few on raw data. Returns (best_power, best_exp), each
+    (J, kind, params) or None. cand_u: candidate onset u values."""
+    n = len(y)
+    ub, yb, wb = _bin_series(u, y, _P3_BINS)
+    # lam per tau from the raw pre-onset point count
+    results = {"power": [], "exp": []}
+    for tau_u in cand_u:
+        lam = min(30, bisect.bisect_left(u, tau_u))
+        if lam < 3:
+            continue
+        for p in POWER_GRID:
+            r = _fit_powexp(ub, yb, wb, tau_u, "power", p, gain_thr,
+                            b0, lam)
+            if r is not None:
+                results["power"].append(r)
+        for k in EXP_GRID:
+            r = _fit_powexp(ub, yb, wb, tau_u, "exp", k, gain_thr,
+                            b0, lam)
+            if r is not None:
+                results["exp"].append(r)
+    best = {}
+    for kind in ("power", "exp"):
+        cands = sorted(results[kind], key=lambda r: r[0])
+        cands = cands[:_P3_REFINE_TOP]
+        refined = None
+        for r in cands:
+            _j, _k, (b, a, tau_u, par) = r
+            lam = min(30, bisect.bisect_left(u, tau_u))
+            rr = _fit_powexp(u, y, [1.0] * n, tau_u, kind, par,
+                             gain_thr, b0, lam)
+            if rr is not None and (refined is None
+                                   or rr[0] < refined[0]):
+                refined = rr
+        best[kind] = refined
+    return best["power"], best["exp"]
+
+
+def _p3_profile_width(u, y, tau_u, shape, par, gain_thr, b0, j_min):
+    """Width (days, in the caller's time units this is u-span scaled
+    by the caller) of the tau range whose J is within _P3_PROFILE_BIC
+    BIC points of the best J for this (shape, par). The caller passes
+    u already scaled to [0,1] and converts the width with the domain
+    span. Returns the width in u units."""
+    n = len(y)
+    # coarse tau scan over the domain (stride to ~40 points)
+    idx = list(range(6, max(7, n - 7)))
+    if len(idx) > 40:
+        st = len(idx) / 40.0
+        idx = [idx[int(i * st)] for i in range(40)]
+    thresh = j_min * math.exp(_P3_PROFILE_BIC / max(1, n))
+    good = []
+    for k in idx:
+        tu = u[k]
+        lam = min(30, bisect.bisect_left(u, tu))
+        if lam < 3:
+            continue
+        r = _fit_powexp(u, y, [1.0] * n, tu, shape, par, gain_thr,
+                        b0, lam)
+        if r is not None and r[0] <= thresh:
+            good.append(tu)
+    if not good:
+        return 0.0
+    return max(good) - min(good)
 
 
 def _shape_onset(tn, yn, c0, hinge, b0, d):
@@ -138,10 +539,16 @@ def _shape_onset(tn, yn, c0, hinge, b0, d):
     All fits use prefix sums of u powers (O(1) per candidate) and a
     small linear solve. Returns (onset_time, source, bic_gain) with
     source in 'quad' / 'cubic' / 'double' / 'double-step' /
-    'step-hinge' when that model beats L by BIC_MARGIN, else (None,
-    'linear', bic_gain). A D win whose first kink is a level jump
-    followed by a flat segment is a step followed by a rise: the
-    onset is the second kink ('double-step')."""
+    'step-hinge' / 'power' / 'exp' when that model beats L by
+    BIC_MARGIN, else (None, 'linear', bic_gain). A D win whose first
+    kink is a level jump followed by a flat segment is a step
+    followed by a rise: the onset is the second kink ('double-step').
+    v6 P3 adds power and exponential hinges (soft-anchored baseline,
+    searched on binned summaries, refined on raw data); a winning P3
+    family is subject to the onset-profile guard (a wide profile
+    needs gain > 2*BIC_MARGIN, else the candidate is dropped)."""
+    _LAST_SHAPE["s_tr"] = None
+    _LAST_SHAPE["s_gain"] = 0.0
     n = len(yn)
     if n < 20 or c0 < 6 or hinge is None:
         return (None, "linear", 0.0)
@@ -149,23 +556,9 @@ def _shape_onset(tn, yn, c0, hinge, b0, d):
     if span <= 0:
         return (None, "linear", 0.0)
     u = [(x - tn[0]) / span for x in tn]
-    pu = [0.0] * (n + 1); pu2 = [0.0] * (n + 1)
-    pu3 = [0.0] * (n + 1); pu4 = [0.0] * (n + 1)
-    pu5 = [0.0] * (n + 1); pu6 = [0.0] * (n + 1)
-    py = [0.0] * (n + 1); puy = [0.0] * (n + 1)
-    pu2y = [0.0] * (n + 1); pu3y = [0.0] * (n + 1)
-    py2 = [0.0] * (n + 1)
-    for i in range(n):
-        ui = u[i]; yi = yn[i]
-        u2 = ui * ui; u3 = u2 * ui; u4 = u3 * ui; u5 = u4 * ui
-        pu[i + 1] = pu[i] + ui; pu2[i + 1] = pu2[i] + u2
-        pu3[i + 1] = pu3[i] + u3; pu4[i + 1] = pu4[i] + u4
-        pu5[i + 1] = pu5[i] + u5; pu6[i + 1] = pu6[i] + u5 * ui
-        py[i + 1] = py[i] + yi; puy[i + 1] = puy[i] + ui * yi
-        pu2y[i + 1] = pu2y[i] + u2 * yi
-        pu3y[i + 1] = pu3y[i] + u3 * yi; py2[i + 1] = py2[i] + yi * yi
-    mean = py[n] / n
-    null = py2[n] - n * mean * mean
+    ps = _ps_build(u, yn)
+    mean = ps["py"][n] / n
+    null = ps["py2"][n] - n * mean * mean
     if null <= 1e-12:
         return (None, "linear", 0.0)
     sse_l = hinge[1] * null
@@ -180,183 +573,19 @@ def _shape_onset(tn, yn, c0, hinge, b0, d):
         step = len(cand) / float(_SHAPE_GRID_Q)
         cand = [cand[int(i * step)] for i in range(_SHAPE_GRID_Q)]
 
-    def _post(j):
-        return (n - j, pu[n] - pu[j], pu2[n] - pu2[j],
-                pu3[n] - pu3[j], pu4[n] - pu4[j], py[n] - py[j],
-                puy[n] - puy[j], pu2y[n] - pu2y[j])
-
-    def _quad(tau_u):
-        j = bisect.bisect_right(u, tau_u)
-        m, su, su2, su3, su4, _sy, suy, su2y = _post(j)
-        if m < 8:
-            return None
-        t = tau_u
-        sh = su - t * m
-        sh2 = su2 - 2 * t * su + t * t * m
-        sh3 = su3 - 3 * t * su2 + 3 * t * t * su - t ** 3 * m
-        sh4 = su4 - 4 * t * su3 + 6 * t * t * su2 - 4 * t ** 3 * su \
-            + t ** 4 * m
-        shy = suy - t * _sy
-        sh2y = su2y - 2 * t * suy + t * t * _sy
-        beta = _solven([[n, sh, sh2], [sh, sh2, sh3], [sh2, sh3, sh4]],
-                       [py[n], shy, sh2y])
-        if beta is None:
-            return None
-        s1, s2 = beta[1], beta[2]
-        h_end = 1.0 - t
-        if s1 < 0 or s1 + 2 * s2 * h_end < 0:
-            return None
-        if s1 * h_end + s2 * h_end * h_end < gain_thr:
-            return None
-        sse = py2[n] - (beta[0] * py[n] + beta[1] * shy + beta[2] * sh2y)
-        if sse < 1e-12:
-            sse = 1e-12
-        return sse
-
-    def _double(t1_u, t2_u):
-        j1 = bisect.bisect_right(u, t1_u)
-        j2 = bisect.bisect_right(u, t2_u)
-        m1, su1, su2_1, _a, _b, sy1, suy1, _c = _post(j1)
-        m2, su2, su2_2, _d, _e, sy2, suy2, _f = _post(j2)
-        if m2 < 8:
-            return None
-        t1, t2 = t1_u, t2_u
-        sh1 = su1 - t1 * m1
-        sh1_2 = su2_1 - 2 * t1 * su1 + t1 * t1 * m1
-        sh2 = su2 - t2 * m2
-        sh2_2 = su2_2 - 2 * t2 * su2 + t2 * t2 * m2
-        sh1h2 = su2_2 - (t1 + t2) * su2 + t1 * t2 * m2
-        sh1y = suy1 - t1 * sy1
-        sh2y = suy2 - t2 * sy2
-        beta = _solven([[n, sh1, sh2], [sh1, sh1_2, sh1h2],
-                        [sh2, sh1h2, sh2_2]],
-                       [py[n], sh1y, sh2y])
-        if beta is None:
-            return None
-        s1, s2 = beta[1], beta[2]
-        if s1 < 0 or s1 + s2 < 0:
-            return None
-        if s1 * (1.0 - t1) + s2 * (1.0 - t2) < gain_thr:
-            return None
-        sse = py2[n] - (beta[0] * py[n] + beta[1] * sh1y + beta[2] * sh2y)
-        if sse < 1e-12:
-            sse = 1e-12
-        return (sse, s1)
-
-    def _cubic(tau_u):
-        j = bisect.bisect_right(u, tau_u)
-        m = n - j
-        if m < 10:
-            return None
-        su = pu[n] - pu[j]; su2 = pu2[n] - pu2[j]
-        su3 = pu3[n] - pu3[j]; su4 = pu4[n] - pu4[j]
-        su5 = pu5[n] - pu5[j]; su6 = pu6[n] - pu6[j]
-        sy = py[n] - py[j]; suy = puy[n] - puy[j]
-        su2y = pu2y[n] - pu2y[j]; su3y = pu3y[n] - pu3y[j]
-        t = tau_u
-        nt = -t
-        tp = [1.0, nt, nt * nt, nt ** 3, nt ** 4, nt ** 5, nt ** 6]
-        S = [m, su, su2, su3, su4, su5, su6]
-        SY = [sy, suy, su2y, su3y]
-        Sh = [0.0] * 7
-        for k in range(7):
-            s = 0.0
-            for jj in range(k + 1):
-                s += math.comb(k, jj) * tp[k - jj] * S[jj]
-            Sh[k] = s
-        Shy = [0.0] * 4
-        for k in range(4):
-            s = 0.0
-            for jj in range(k + 1):
-                s += math.comb(k, jj) * tp[k - jj] * SY[jj]
-            Shy[k] = s
-        beta = _solven([[n, Sh[1], Sh[2], Sh[3]],
-                        [Sh[1], Sh[2], Sh[3], Sh[4]],
-                        [Sh[2], Sh[3], Sh[4], Sh[5]],
-                        [Sh[3], Sh[4], Sh[5], Sh[6]]],
-                       [py[n], Shy[1], Shy[2], Shy[3]])
-        if beta is None:
-            return None
-        s1, s2, s3 = beta[1], beta[2], beta[3]
-        h_end = 1.0 - t
-        # monotone non-decreasing: derivative at 0, H/2, H and at the
-        # vertex of the derivative parabola when inside.
-        for hh in (0.0, 0.5 * h_end, h_end):
-            if s1 + 2 * s2 * hh + 3 * s3 * hh * hh < 0:
-                return None
-        if s3 != 0:
-            hv = -s2 / (3 * s3)
-            if 0.0 < hv < h_end and \
-                    s1 + 2 * s2 * hv + 3 * s3 * hv * hv < 0:
-                return None
-        if s1 * h_end + s2 * h_end * h_end + s3 * h_end ** 3 < gain_thr:
-            return None
-        sse = py2[n] - (beta[0] * py[n] + beta[1] * Shy[1]
-                        + beta[2] * Shy[2] + beta[3] * Shy[3])
-        if sse < 1e-12:
-            sse = 1e-12
-        return sse
-
-    def _step_hinge(ts_u, tr_u):
-        # Shoulder model: y = b + h*1[u>=ts] + s*max(0, u-tr). The
-        # double hinge cannot express a step (it is continuous), so it
-        # spends both kinks on the jump and never marks the rise start.
-        j_s = bisect.bisect_right(u, ts_u)
-        j_r = bisect.bisect_right(u, tr_u)
-        n_s = n - j_s
-        if n_s < 3:
-            return None
-        m_r, su_r, su2_r, _a, _b, sy_r, suy_r, _c = _post(j_r)
-        if m_r < 8:
-            return None
-        t = tr_u
-        sh = su_r - t * m_r
-        sh2 = su2_r - 2 * t * su_r + t * t * m_r
-        shy = suy_r - t * sy_r
-        sy_s = py[n] - py[j_s]
-        beta = _solven([[n, n_s, sh], [n_s, n_s, sh], [sh, sh, sh2]],
-                       [py[n], sy_s, shy])
-        if beta is None:
-            return None
-        h, s = beta[1], beta[2]
-        if h < max(0.06, 0.6 * d) or s < 0:
-            return None
-        if s * (1.0 - t) < gain_thr:
-            return None
-        sse = py2[n] - (beta[0] * py[n] + beta[1] * sy_s + beta[2] * shy)
-        if sse < 1e-12:
-            sse = 1e-12
-        return sse
-
-    def _cont_kink_ok(tr):
-        # True when tr is a continuous kink (slope change, no level
-        # jump) followed by a sustained climb. Guards shape onsets
-        # against staircase steps, which jump at tr and then flatten.
-        j0 = bisect.bisect_left(tn, tr - 2.0)
-        j1 = bisect.bisect_left(tn, tr)
-        j2 = bisect.bisect_right(tn, tr + 2.0)
-        j3 = bisect.bisect_right(tn, tr + 5.0)
-        j4 = bisect.bisect_left(tn, tr + 15.0)
-        j5 = bisect.bisect_left(tn, min(tr + 30.0, tn[-1]))
-        pre_r = yn[j0:j1]; post_r = yn[j1:j2]
-        early = yn[j1:j3]; late = yn[j4:j5]
-        if not pre_r or not post_r or len(late) < 2:
-            return False
-        jump_r = _median(post_r) - _median(pre_r)
-        climb = _median(late) - _median(early)
-        return (jump_r < max(0.06, 0.6 * d)
-                and climb >= max(0.04, 0.5 * d))
+    def _cont_kink_ok_local(tr):
+        return _cont_kink_ok(tn, yn, tr, d)
 
     best_q = None
     for k in cand:
-        sse = _quad(u[k])
-        if sse is not None and (best_q is None or sse < best_q[0]):
-            best_q = (sse, tn[k])
+        r = _fit_quad_ps(ps, u[k], gain_thr)
+        if r is not None and (best_q is None or r[0] < best_q[0]):
+            best_q = (r[0], tn[k])
     best_c = None
     for k in cand:
-        sse = _cubic(u[k])
-        if sse is not None and (best_c is None or sse < best_c[0]):
-            best_c = (sse, tn[k])
+        r = _fit_cubic_ps(ps, u[k], gain_thr)
+        if r is not None and (best_c is None or r[0] < best_c[0]):
+            best_c = (r[0], tn[k])
     dcand = cand
     if len(dcand) > _SHAPE_GRID_D:
         step = len(dcand) / float(_SHAPE_GRID_D)
@@ -366,22 +595,39 @@ def _shape_onset(tn, yn, c0, hinge, b0, d):
         for k2 in dcand[i1 + 1:]:
             if tn[k2] - tn[k1] < 5.0:
                 continue
-            r = _double(u[k1], u[k2])
+            r = _fit_double_ps(ps, u[k1], u[k2], gain_thr)
             if r is not None and (best_d is None or r[0] < best_d[0]):
-                best_d = (r[0], k1, k2, r[1])
+                best_d = (r[0], k1, k2, r[2][1])
     best_s = None
     for i_s, k_s in enumerate(dcand):
         for k_r in dcand[i_s + 1:]:
             if tn[k_r] - tn[k_s] < 3.0:
                 continue
-            sse = _step_hinge(u[k_s], u[k_r])
-            if sse is not None and (best_s is None or sse < best_s[0]):
-                best_s = (sse, tn[k_r])
-    if best_s is not None and not _cont_kink_ok(best_s[1]):
+            r = _fit_step_ps(ps, u[k_s], u[k_r], gain_thr, d)
+            if r is not None and (best_s is None or r[0] < best_s[0]):
+                best_s = (r[0], tn[k_s], tn[k_r])
+    # v6 P5: record the best step+hinge rise-start and its BIC gain
+    # for the second opinion in _rise_onset, even when the S model
+    # does not win (gain below BIC_MARGIN) or its tr fails the
+    # continuous-kink check (the P5 override re-checks it itself).
+    _LAST_SHAPE["s_tr"] = best_s[2] if best_s is not None else None
+    _LAST_SHAPE["s_gain"] = (bic_l - (n * math.log(best_s[0] / n)
+                                      + 5.0 * math.log(n))
+                             if best_s is not None else 0.0)
+    _LAST_SHAPE["s_ts"] = best_s[1] if best_s is not None else None
+    if best_s is not None and not _cont_kink_ok_local(best_s[2]):
         # A staircase's second step fails the continuous-kink check
         # (it jumps at tr and then flattens); a genuine shoulder+rise
         # passes it.
         best_s = None
+    # v6 P3: power / exponential hinges (soft-anchored baseline).
+    # Searched on binned summaries, refined on raw data; each family
+    # competes by BIC (k = 4) against the linear hinge.
+    pcand = cand
+    if len(pcand) > _P3_TAU_GRID:
+        step = len(pcand) / float(_P3_TAU_GRID)
+        pcand = [pcand[int(i * step)] for i in range(_P3_TAU_GRID)]
+    p3p, p3e = _p3_search(u, yn, [u[k] for k in pcand], gain_thr, b0)
     cands = []
     if best_q is not None:
         cands.append((n * math.log(best_q[0] / n) + 4.0 * math.log(n),
@@ -394,14 +640,56 @@ def _shape_onset(tn, yn, c0, hinge, b0, d):
                       "double", best_d))
     if best_s is not None:
         cands.append((n * math.log(best_s[0] / n) + 5.0 * math.log(n),
-                      "step-hinge", best_s))
+                      "step-hinge", (best_s[0], best_s[2])))
+    for r in (p3p, p3e):
+        if r is not None:
+            j, kind, params = r
+            bic = n * math.log(j / n) + 4.0 * math.log(n)
+            onset_t = tn[0] + params[2] * span
+            cands.append((bic, kind, (j, onset_t, params[2],
+                                      params[3])))
     if not cands:
         return (None, "linear", 0.0)
-    bic_best, src, best = min(cands, key=lambda x: x[0])
-    gain = bic_l - bic_best
-    if gain <= BIC_MARGIN:
-        return (None, "linear", gain)
-    if src in ("quad", "cubic", "step-hinge"):
+    # Pick the best family. P3 nesting preference: power/exp are
+    # constrained models (no linear term, soft-anchored baseline)
+    # whose onset is better identified than the unconstrained
+    # quad/cubic; when a P3 candidate clears the BIC margin on its
+    # own and is within _P3_NEST_MARGIN of the best family, prefer
+    # it -- the unconstrained advantage is likely noise-fitting
+    # (b1: quad's free linear term shifts its onset +6 days late
+    # while power-p2 recovers it, yet quad wins BIC by ~11 points).
+    # A winning P3 family is subject to the onset-profile guard (a
+    # wide profile means the onset is not identifiable, so a marginal
+    # BIC advantage cannot move it far). A rejected P3 candidate is
+    # dropped and the selection repeats among the rest.
+    winner = None
+    while cands:
+        bic_best, src, best = min(cands, key=lambda x: x[0])
+        p3_cands = [c for c in cands if c[1] in ("power", "exp")]
+        if p3_cands:
+            bic_p3, src_p3, best_p3 = min(p3_cands,
+                                          key=lambda x: x[0])
+            if (bic_p3 <= bic_best + _P3_NEST_MARGIN
+                    and bic_l - bic_p3 > BIC_MARGIN):
+                bic_best, src, best = bic_p3, src_p3, best_p3
+        gain = bic_l - bic_best
+        if gain <= BIC_MARGIN:
+            return (None, "linear", gain)
+        if src in ("power", "exp"):
+            w_u = _p3_profile_width(u, yn, best[2], src, best[3],
+                                    gain_thr, b0, best[0])
+            if (w_u * span > _P3_PROFILE_MAX_WIDTH
+                    and gain <= _P3_PROFILE_GAIN_MULT * BIC_MARGIN):
+                cands = [c for c in cands
+                         if not (c[0] == bic_best and c[1] == src
+                                 and c[2] == best)]
+                continue
+        winner = (bic_best, src, best, gain)
+        break
+    if winner is None:
+        return (None, "linear", 0.0)
+    bic_best, src, best, gain = winner
+    if src in ("quad", "cubic", "step-hinge", "power", "exp"):
         return (best[1], src, gain)
     # double: a first kink that is a level jump followed by a flat
     # segment is a step (shoulder), not a rise; the onset is then the
@@ -423,7 +711,7 @@ def _shape_onset(tn, yn, c0, hinge, b0, d):
         _LAST_SHAPE.update(t1=t1, t2=t2, s1=best[3], jump=jump,
                            flat=flat)
         if jump >= max(0.06, 0.6 * d) and flat < max(0.03, 0.3 * d):
-            if _cont_kink_ok(t2):
+            if _cont_kink_ok_local(t2):
                 _LAST_SHAPE["step_fired"] = True
                 return (t2, "double-step", gain)
     _LAST_SHAPE["step_fired"] = False
@@ -519,7 +807,7 @@ def _rise_onset(ta, ya, med5, c0, hinge, b0, d):
     onset already skipped its shoulder, so no guard is applied to it.
 
     Returns (onset, source); source in 'linear' / 'quad' / 'double' /
-    'double-step' / 'guard'.
+    'double-step' / 'power' / 'exp' / 'guard' / 'p5'.
     """
     g = hinge[0]
     src = "linear"
@@ -539,6 +827,42 @@ def _rise_onset(ta, ya, med5, c0, hinge, b0, d):
         support = sum(1 for x in dev if x > thr)
         if shoulder > thr and support >= 3:
             return (_hinge_onset(ta, ya, c0), "guard")
+    # v6 P5: short-shoulder second opinion. The step+hinge model
+    # often recovers the true rise start after a shoulder step, but
+    # its BIC gain is below BIC_MARGIN so it never wins. Let it
+    # override the primary onset only when: its rise start is
+    # meaningfully later, its fit is decent, its step is a genuine
+    # level jump (not a two-stage slope change -- a1's S-step jump
+    # is <=0.05, a shoulder's is ~0.09+), and its rise start is a
+    # continuous kink (not itself a step). It only ever moves the
+    # onset later.
+    if _P5_ENABLED:
+        s_tr = _LAST_SHAPE.get("s_tr")
+        s_ts = _LAST_SHAPE.get("s_ts")
+        s_gain = _LAST_SHAPE.get("s_gain", 0.0)
+        if (s_tr is not None and s_ts is not None
+                and s_gain > _P5_MIN_GAIN
+                and s_tr > g + _P5_MIN_SHIFT):
+            pre_j = [med5[i] for i in range(end)
+                     if s_ts - 6.0 <= ta[i] < s_ts]
+            post_j = [med5[i] for i in range(end)
+                      if s_ts <= ta[i] < s_ts + 3.0]
+            flat_a = [med5[i] for i in range(end)
+                      if s_ts + 1.0 <= ta[i] < s_ts + 4.0]
+            flat_b = [med5[i] for i in range(end)
+                      if s_ts + 7.0 <= ta[i] < s_ts + 12.0]
+            step = (_median(post_j) - _median(pre_j)
+                    if pre_j and post_j else 0.0)
+            flat = (_median(flat_b) - _median(flat_a)
+                    if flat_a and flat_b else 9.9)
+            # A shoulder is a step followed by a FLAT segment; a
+            # concave rise is steep at the start but keeps climbing
+            # (flat 0.04-0.10), and a two-stage rise has no step at
+            # all. Measured: jump>0.06 & flat<0.03 fires on 32/50 d,
+            # 0/50 a1/c1/c2, 1/50 a2.
+            if (step > max(0.06, 0.6 * d) and flat < 0.03
+                    and _cont_kink_ok(ta[:end], med5[:end], s_tr, d)):
+                return (s_tr, "p5")
     return (g, src)
 
 
@@ -645,7 +969,7 @@ def classify(t,v):
         # v4: prefer the shape-model onset when it was confidently
         # selected; otherwise keep v3's local hinge.
         if rise_src in ("quad", "cubic", "double", "double-step",
-                        "step-hinge"):
+                        "step-hinge", "power", "exp", "p5"):
             return ("sustained_rise", rise_onset)
         return ("sustained_rise",_hinge_onset(ta,ya,c0))
     return ("step_stable",ta[onset_idx])
