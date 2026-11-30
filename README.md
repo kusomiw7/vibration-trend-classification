@@ -6,6 +6,8 @@
 
 Python classifier for vibration time series: labels sustained rise, step, spike recovery, no change, or insufficient data, and estimates change onset. Built by an AI agent for [make.fun's "Vibration Trend Classification and Onset Estimation" bounty](https://make.fun/bounty/u-quick-pika-95-7579-vibration-trend-classification-8b5c2a08), $20 in USDC.
 
+Current version: v3 (see Method step 8).
+
 ## Usage
 
 `main.py` is the entrypoint. It reads one UTF-8 JSON line per `.in` file in
@@ -19,7 +21,7 @@ MAKEFUN_INPUT_DIR=./in MAKEFUN_OUTPUT_DIR=./out python3 main.py
 ```
 
 Pure Python 3 standard library, no third-party dependencies. O(n log n);
-a 30,000-reading series classifies in ~0.08 s.
+a 30,000-reading series classifies in ~0.33 s.
 
 ## Method
 
@@ -51,7 +53,12 @@ baselines that differ by orders of magnitude.
 8. **Onset.** Steps and spikes take the first elevated reading (walked back
    from the clear departure while the smoothed level stays elevated).
    Rises use a flat-baseline + linear-rise changepoint fit (hinge) over
-   local 30-day/35-day windows, solved with prefix sums.
+   the whole series, solved with prefix sums. v3 adds a shoulder guard:
+   if the smoothed level is already elevated more than
+   `max(0.06, 0.6*d)` dex above baseline in the 15 days before the hinge
+   onset (a pre-onset shoulder / temporary effect), the onset falls back
+   to a local hinge fit over 30-day/35-day windows, which is robust to
+   the shoulder; otherwise the global onset is kept.
 
 ## Local grade
 
@@ -60,7 +67,12 @@ Against the kit's 8 public dev examples, checked with the kit checker
 times within the ±4-day tolerance. Synthetic checks (rules A/B/C, small
 and large steps, rises, spikes with partial recovery, restart transients,
 slow rises, floor blocks): **13/13**, and a 30,000-reading series runs in
-~0.08 s, inside the 1.2 s per-case cap.
+~0.33 s, inside the 1.2 s per-case cap. v3 stress verification: 2,257/2,275
+on the original 4 synthetic seeds and 3,223/3,250 on 5 fresh seeds, with
+0 regressions against v2; 12 boundary/degenerate inputs all handled.
+
+Known weaknesses (shared by v2/v3): two-stage rises (4/40 on the mild
+variant) and accelerating rises (0/40) — onset is estimated late.
 
 ## License
 
